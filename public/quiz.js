@@ -26,7 +26,13 @@ const QUIZ_ROUND_DESC = {
   quickClick: 'Race through a stack of cards, tapping Yes or No before a 4-second timer runs out. Partial credit per correct card.',
 };
 
-const conn = connect('quiz', onStateUpdate, showToast);
+// Each browser gets its own private quiz, found again after a refresh.
+let quizId = localStorage.getItem('quizId');
+if (!quizId) {
+  quizId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now());
+  localStorage.setItem('quizId', quizId);
+}
+const conn = connect('quiz', onStateUpdate, showToast, { hello: () => ({ quizId }) });
 
 function onStateUpdate(state) {
   if (state.phase === 'setup' && lastPhase !== 'setup') quizPlayer = { name: '', color: PLAYER_COLORS[0] };

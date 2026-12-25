@@ -100,6 +100,7 @@ function createGame(questions, notify = () => {}, opts = {}) {
   let G = {
     phase: 'setup', // setup | round_select | category_select | round_intro | question | leaderboard | game_over
     players: [],    // [{name, score, color}]
+    multi: false,   // true = every player answers on their own device, all at once
     selectedRounds: [],
     categoryCounts: {}, // {category: questions to play from it in EACH round}
     deck: {},           // {round: [questions drawn for this game]}, built by beginGame
@@ -119,7 +120,7 @@ function createGame(questions, notify = () => {}, opts = {}) {
 
   const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 
-  function setupPlayers(entries) {
+  function setupPlayers(entries, multi = false) {
     const players = (entries || [])
       .map(e => ({ name: ((e && e.name) || '').trim(), color: e && e.color }))
       .filter(e => e.name)
@@ -130,6 +131,7 @@ function createGame(questions, notify = () => {}, opts = {}) {
       }));
     if (players.length === 0) throw new Error('At least one player name is required');
     G.players = players;
+    G.multi = !!multi;
     G.selectedRounds = [...ROUNDS];
     G.categoryCounts = Object.fromEntries(CATEGORIES.map(c => [c, 1]));
     G.phase = 'round_select';
@@ -247,7 +249,7 @@ function createGame(questions, notify = () => {}, opts = {}) {
         qForPlay = shuffleOptions(q);
       }
       G.ms = { type: round, q: qForPlay, phase: 'collecting', turnIdx: 0, answers: G.players.map(() => undefined) };
-      if (round === 'cluePyramid') G.ms.revealedCount = 1;
+      if (round === 'cluePyramid') G.ms.clueCount = G.players.map(() => 1); // clues each player has revealed
     }
   }
 
@@ -270,9 +272,29 @@ function createGame(questions, notify = () => {}, opts = {}) {
     advanceToNext();
   }
 
+  // Which player an answer belongs to. Pass-and-play: whoever's turn it is.
+  // Multi-device: the player whose device sent it (`player`), any order.
+  function actorFor(player) {
+    if (!G.multi) return G.ms.turnIdx;
+    if (!Number.isInteger(player) || !G.players[player]) throw new Error('You are not a player in this game');
+    return player;
+  }
+
+  // Once every player has answered: score the question and reveal it.
+  // Otherwise (pass-and-play) hand the turn to the next player still to answer.
+  function afterAnswer(s, scoreFn) {
+    const nextIdx = s.answers.findIndex(a => a === undefined);
+    if (nextIdx === -1) {
+      s.phase = 'revealed';
+      G.players.forEach((p, i) => { p.score += scoreFn(s, i); });
+    } else {
+      s.turnIdx = nextIdx;
+    }
+  }
+
   // ─── Quickstarter / Fact or Fiction / Estimation / Bucket Sort / Clue Pyramid ──
 
-  function parseAnswer(s, answer) {
+  function parseAnswer(s, answer, i) {
     if (s.type === 'estimation') {
       return Number.isFinite(parseFloat(answer)) ? parseFloat(answer) : null;
     }
@@ -292,35 +314,34 @@ function createGame(questions, notify = () => {}, opts = {}) {
     }
     if (s.type === 'cluePyramid') {
       const choice = Number.isInteger(answer) ? answer : null;
-      return { choice, points: s.q.clues[s.revealedCount - 1].points, cluesTaken: s.revealedCount };
+      const taken = s.clueCount[i];
+      return { choice, points: s.q.clues[taken - 1].points, cluesTaken: taken };
     }
     return Number.isInteger(answer) ? answer : null;
   }
 
-  function submitAnswer(answer) {
+  function collectingState(type) {
     if (G.phase !== 'question') throw new Error('Not in a question');
     const s = G.ms;
     if (!s || s.phase !== 'collecting') throw new Error('Not collecting answers');
-
-    s.answers[s.turnIdx] = parseAnswer(s, answer);
-
-    const nextIdx = s.answers.findIndex(a => a === undefined);
-    if (nextIdx === -1) {
-      s.phase = 'revealed';
-      G.players.forEach((p, i) => {
-        p.score += scoreFor(s, i);
-      });
-    } else {
-      s.turnIdx = nextIdx;
-      if (s.type === 'cluePyramid') s.revealedCount = 1;
-    }
+    if (type && s.type !== type) throw new Error('Wrong kind of question');
+    return s;
   }
 
-  function revealClue() {
-    if (G.phase !== 'question' || currentRound() !== 'cluePyramid') throw new Error('Not in a Clue Pyramid question');
-    const s = G.ms;
-    if (s.phase !== 'collecting') throw new Error('Not collecting answers');
-    if (s.revealedCount < s.q.clues.length) s.revealedCount++;
+  function submitAnswer(answer, player) {
+    const s = collectingState();
+    if (s.type === 'grabBag' || s.type === 'quickClick') throw new Error('Wrong kind of question');
+    const i = actorFor(player);
+    if (s.answers[i] !== undefined) throw new Error('You already answered');
+    s.answers[i] = parseAnswer(s, answer, i);
+    afterAnswer(s, scoreFor);
+  }
+
+  function revealClue(player) {
+    const s = collectingState('cluePyramid');
+    const i = actorFor(player);
+    if (s.answers[i] !== undefined) throw new Error('You already answered');
+    if (s.clueCount[i] < s.q.clues.length) s.clueCount[i]++;
   }
 
   function scoreFor(s, i) {
@@ -372,9 +393,10 @@ function createGame(questions, notify = () => {}, opts = {}) {
     s.done = true;
   }
 
-  function pickTile(tileIndex) {
+  function pickTile(tileIndex, player) {
     if (G.phase !== 'question' || currentRound() !== 'grabBag') throw new Error('Not in a Grab Bag question');
     const s = G.ms;
+    if (G.multi && player !== s.turnIdx) throw new Error("It's not your turn");
     if (s.done || !s.board[tileIndex] || s.board[tileIndex].selected) throw new Error('Invalid tile');
 
     const tile = s.board[tileIndex];
@@ -405,64 +427,54 @@ function createGame(questions, notify = () => {}, opts = {}) {
       type: 'quickClick', q,
       phase: 'collecting',
       turnIdx: 0,
-      cardIdx: 0,
-      ready: false,          // has the current player tapped "Go!" yet (device passed, ready to start)
-      currentResults: [],    // raw YES/NO/null answers built up during the current player's run
       answers: G.players.map(() => undefined), // completed answer arrays once a player finishes
-      cardStartedAt: null,
-      timer: null,
+      // Each player's run through the cards. No timer runs until that player
+      // taps "Go!", and in multi-device play everyone runs at the same time.
+      runs: G.players.map(() => ({ cardIdx: 0, ready: false, results: [], startedAt: null, timer: null })),
     };
-    // No timer yet — the first card only starts once this player taps "Go!".
   }
 
-  function quickClickReady() {
-    if (G.phase !== 'question' || currentRound() !== 'quickClick') throw new Error('Not in a Quick Click question');
-    const s = G.ms;
-    if (s.phase !== 'collecting' || s.ready) throw new Error('Not waiting to start');
-    s.ready = true;
-    s.cardStartedAt = Date.now();
-    scheduleQCTimeout();
+  function quickClickReady(player) {
+    const s = collectingState('quickClick');
+    const i = actorFor(player);
+    const run = s.runs[i];
+    if (s.answers[i] !== undefined || run.ready) throw new Error('Not waiting to start');
+    run.ready = true;
+    run.startedAt = Date.now();
+    scheduleQCTimeout(s, i);
   }
 
-  function scheduleQCTimeout() {
-    const s = G.ms;
-    const turnAtSchedule = s.turnIdx;
-    const cardAtSchedule = s.cardIdx;
-    s.timer = setTimeout(() => {
+  function scheduleQCTimeout(s, i) {
+    const run = s.runs[i];
+    const cardAtSchedule = run.cardIdx;
+    run.timer = setTimeout(() => {
       // Guard against a stale timer firing after reset/advance replaced state.
-      if (G.ms !== s || s.turnIdx !== turnAtSchedule || s.cardIdx !== cardAtSchedule) return;
-      quickClickAnswer(null); // timed out = auto-incorrect
+      if (G.ms !== s || s.phase !== 'collecting' || run.cardIdx !== cardAtSchedule) return;
+      answerCard(s, i, null); // timed out = auto-incorrect
       notify();
     }, QUICK_CLICK_MS);
   }
 
-  function quickClickAnswer(answer) {
-    if (G.phase !== 'question' || currentRound() !== 'quickClick') throw new Error('Not in a Quick Click question');
-    const s = G.ms;
-    if (s.phase !== 'collecting') throw new Error('Not collecting answers');
-    if (!s.ready) throw new Error('Not ready yet');
-    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+  function quickClickAnswer(answer, player) {
+    const s = collectingState('quickClick');
+    answerCard(s, actorFor(player), answer === 'YES' || answer === 'NO' ? answer : null);
+  }
 
-    s.currentResults.push(answer);
-    s.cardIdx++;
+  function answerCard(s, i, answer) {
+    const run = s.runs[i];
+    if (!run.ready) throw new Error('Not ready yet');
+    if (run.timer) { clearTimeout(run.timer); run.timer = null; }
 
-    if (s.cardIdx >= s.q.rounds.length) {
-      s.answers[s.turnIdx] = s.currentResults;
-      const nextIdx = s.answers.findIndex(a => a === undefined);
-      if (nextIdx === -1) {
-        s.phase = 'revealed';
-        G.players.forEach((p, i) => { p.score += scoreForQC(s, i); });
-        return;
-      }
-      s.turnIdx = nextIdx;
-      s.cardIdx = 0;
-      s.currentResults = [];
-      s.ready = false; // next player must tap "Go!" before their own timer starts
+    run.results.push(answer);
+    run.cardIdx++;
+    if (run.cardIdx >= s.q.rounds.length) {
+      run.ready = false;
+      s.answers[i] = run.results;
+      afterAnswer(s, scoreForQC);
       return;
     }
-
-    s.cardStartedAt = Date.now();
-    scheduleQCTimeout();
+    run.startedAt = Date.now();
+    scheduleQCTimeout(s, i);
   }
 
   function scoreForQC(s, i) {
@@ -470,13 +482,44 @@ function createGame(questions, notify = () => {}, opts = {}) {
     return s.answers[i].reduce((sum, ans, j) => sum + (ans === s.q.rounds[j].correctButton ? scaled(30, max) : 0), 0);
   }
 
+  // ─── Skip ───────────────────────────────────────────────────────────────
+
+  // The host's way past a player who has stopped answering (phone locked or
+  // gone): their missing answers count as blank and the question is revealed.
+  // In Grab Bag it locks out whoever is stuck on their pick.
+  function skipWaiting() {
+    if (G.phase !== 'question' || !G.ms) throw new Error('Not in a question');
+    const s = G.ms;
+    if (s.type === 'grabBag') {
+      if (s.done) throw new Error('Nobody to skip');
+      s.locked.add(s.turnIdx);
+      s.turnIdx = (s.turnIdx + 1) % G.players.length;
+      skipLockedGB();
+      return;
+    }
+    if (s.phase !== 'collecting') throw new Error('Not collecting answers');
+    s.answers.forEach((a, i) => {
+      if (a !== undefined) return;
+      if (s.type === 'quickClick') {
+        const run = s.runs[i];
+        if (run.timer) { clearTimeout(run.timer); run.timer = null; }
+        run.ready = false;
+        s.answers[i] = s.q.rounds.map((_, j) => (j < run.results.length ? run.results[j] : null));
+      } else {
+        s.answers[i] = parseAnswer(s, null, i);
+      }
+    });
+    afterAnswer(s, s.type === 'quickClick' ? scoreForQC : scoreFor);
+  }
+
   // ─── Reset ──────────────────────────────────────────────────────────────
 
   function reset() {
-    if (G.ms && G.ms.timer) clearTimeout(G.ms.timer);
+    if (G.ms && G.ms.runs) G.ms.runs.forEach(run => clearTimeout(run.timer));
     G = {
       phase: 'setup',
       players: [],
+      multi: false,
       selectedRounds: [],
       categoryCounts: {},
       deck: {},
@@ -488,11 +531,17 @@ function createGame(questions, notify = () => {}, opts = {}) {
 
   // ─── Snapshot (privacy-filtered public state) ──────────────────────────────
 
-  function snapshot(role) {
+  // `viewer` decides which private details are included:
+  //   'display' — nothing private (the whole room can see the TV)
+  //   'turn'    — whoever's turn it is, for the shared pass-and-play device
+  //   a number  — that player's own device in multi-device play
+  function snapshot(viewer) {
+    if (viewer === 'control') viewer = 'turn';
     const round = G.phase === 'question' || G.phase === 'round_intro' ? currentRound() : null;
     const base = {
       phase: G.phase,
       players: G.players.map(p => ({ name: p.name, score: p.score, color: p.color })),
+      multi: G.multi,
       selectedRounds: G.selectedRounds,
       roundIndex: G.roundIndex,
       questionIndex: G.questionIndex,
@@ -512,6 +561,11 @@ function createGame(questions, notify = () => {}, opts = {}) {
     if (G.phase !== 'question' || !G.ms) return base;
 
     const s = G.ms;
+    // The player whose private screen this is, or null for the TV.
+    const me = viewer === 'turn' ? s.turnIdx : (Number.isInteger(viewer) && G.players[viewer] ? viewer : null);
+    // Whose answer entry to show: pass-and-play has one turn at a time, while
+    // in multi-device play each device shows its own player's.
+    const turnIdx = G.multi ? me : s.turnIdx;
 
     if (s.type === 'grabBag') {
       base.question = { category: s.q.category, prompt: s.q.prompt };
@@ -538,22 +592,22 @@ function createGame(questions, notify = () => {}, opts = {}) {
 
     if (s.type === 'quickClick') {
       base.question = { category: s.q.category, prompt: s.q.prompt, totalCards: s.q.rounds.length };
+      const run = me !== null ? s.runs[me] : null;
       base.view = {
         type: 'quickClick',
         phase: s.phase,
-        turnIdx: s.turnIdx,
+        turnIdx,
         submitted: s.answers.map(a => a !== undefined),
-        ready: s.ready,
+        ready: !!(run && run.ready),
       };
-      if (role === 'control' && s.phase === 'collecting' && s.ready) {
-        // Only the controller sees the live card — the display must not show
-        // it, or the next player (who picks up the same controller) would
-        // already know every card's answer before their own turn starts.
-        base.view.cardIdx = s.cardIdx;
-        base.view.card = s.q.rounds[s.cardIdx].item;
-        base.view.cardStartedAt = s.cardStartedAt;
+      if (run && s.phase === 'collecting' && run.ready) {
+        // Only the player's own device sees the live card — the display must
+        // not show it, or later players would know the answers in advance.
+        base.view.cardIdx = run.cardIdx;
+        base.view.card = s.q.rounds[run.cardIdx].item;
+        base.view.cardStartedAt = run.startedAt;
         base.view.timeLimitMs = QUICK_CLICK_MS;
-        base.view.currentResults = s.currentResults;
+        base.view.currentResults = run.results;
       }
       if (s.phase === 'revealed') {
         base.view.answers = s.answers;
@@ -597,16 +651,17 @@ function createGame(questions, notify = () => {}, opts = {}) {
       base.view = {
         type: s.type,
         phase: 'collecting',
-        turnIdx: s.turnIdx,
+        turnIdx,
         submitted: s.answers.map(a => a !== undefined),
       };
-      if (s.type === 'cluePyramid' && role === 'control') {
-        // Only the controller sees live clue progress — the display must not
-        // leak clue text/points to the room, or a later player could answer
-        // for full points having already overheard an earlier clue.
-        base.view.cluesRevealed = s.q.clues.slice(0, s.revealedCount).map(c => c.text);
-        base.view.currentPoints = scaled(s.q.clues[s.revealedCount - 1].points, Math.max(...s.q.clues.map(c => c.points)));
-        base.view.canRevealMore = s.revealedCount < s.q.clues.length;
+      if (s.type === 'cluePyramid' && me !== null) {
+        // Only the player's own device sees their clue progress — the display
+        // must not leak clue text/points to the room, or a later player could
+        // answer for full points having already overheard an earlier clue.
+        const taken = s.clueCount[me];
+        base.view.cluesRevealed = s.q.clues.slice(0, taken).map(c => c.text);
+        base.view.currentPoints = scaled(s.q.clues[taken - 1].points, Math.max(...s.q.clues.map(c => c.points)));
+        base.view.canRevealMore = taken < s.q.clues.length;
       }
     } else {
       base.view = {
@@ -629,7 +684,7 @@ function createGame(questions, notify = () => {}, opts = {}) {
 
   return {
     setupPlayers, selectRounds, confirmRounds, backToRounds, adjustCategory, beginGame, beginRoundQuestions,
-    submitAnswer, pickTile, reveal, revealClue, quickClickReady, quickClickAnswer, next, nextRound, reset,
+    submitAnswer, pickTile, reveal, revealClue, quickClickReady, quickClickAnswer, next, nextRound, skipWaiting, reset,
     snapshot,
   };
 }

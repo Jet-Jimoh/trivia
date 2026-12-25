@@ -4,7 +4,67 @@
 const root = document.getElementById('app');
 let STATE = null;
 
-connect('display', state => { STATE = state; render(); fitToScreen(); });
+// The TV joins a game by its code: typed here, or from ?code= in the address.
+let roomCode = codeFromURL();
+let codeError = '';
+
+const conn = connect('display', state => {
+  STATE = state;
+  codeError = '';
+  setURLCode(state.room.code);
+  render();
+  fitToScreen();
+}, null, {
+  hello: () => ({ code: roomCode }),
+  onMessage: msg => {
+    if (msg.type === 'noRoom') {
+      STATE = null;
+      codeError = msg.message;
+      if (roomCode) setURLCode('');
+      roomCode = '';
+      renderCodeEntry();
+    }
+  },
+});
+
+function submitCode() {
+  const input = document.getElementById('tv-code');
+  roomCode = input.value.trim().toUpperCase();
+  if (roomCode.length !== 4) { codeError = 'Game codes are 4 letters'; renderCodeEntry(); return; }
+  conn.rehello();
+}
+
+function renderCodeEntry() {
+  root.style.setProperty('--fit', 1);
+  root.innerHTML = `
+    <div class="full-center">
+      <div class="game-title">Trivia!</div>
+      <div class="setup-card">
+        <h2>Enter the game code</h2>
+        <div class="disp-hint">Shown on the host's controller</div>
+        <input id="tv-code" class="name-input code-input" type="text" maxlength="4" autocomplete="off"
+          autocapitalize="characters" placeholder="ABCD"
+          oninput="this.value = this.value.toUpperCase().replace(/[^A-Z]/g, '')"
+          onkeydown="if(event.key==='Enter') submitCode()">
+        ${codeError ? `<div class="code-error">${esc(codeError)}</div>` : ''}
+        <button class="btn-primary" onclick="submitCode()">Connect</button>
+        <div class="disp-hint">No game yet? Open <strong>${esc(location.origin)}/control</strong> to host one.</div>
+      </div>
+    </div>`;
+  document.getElementById('tv-code').focus();
+}
+
+// Who's answering: the player holding the controller, or everyone on their phones.
+function turnLineHTML(v, action) {
+  if (STATE.multi) {
+    return `<div class="disp-turn">📱 Everyone ${action} on your phone</div>`;
+  }
+  const p = STATE.players[v.turnIdx];
+  return `<div class="disp-turn">
+      <span class="p-dot" style="background:${p.color}"></span>
+      ${esc(p.name)}'s turn — ${action} on the controller
+    </div>`;
+}
 window.addEventListener('resize', fitToScreen);
 
 // Nobody can scroll the TV, so zoom each screen to the largest size at which
@@ -62,15 +122,27 @@ function headerHTML() {
 }
 
 function renderSetup() {
+  const room = STATE.room;
+  const lobby = room.multi ? room.lobby : [];
   root.innerHTML = `
     <div class="full-center">
       <div class="game-title">Trivia!</div>
-      <div class="disp-hint">Set up players on the controller</div>
-      ${STATE.players.length ? `<div class="disp-join-list">
-        ${STATE.players.map(p => `<div class="disp-join-chip" style="border-color:${p.color}">
-          <span class="p-dot" style="background:${p.color}"></span>${esc(p.name)}
-        </div>`).join('')}
-      </div>` : ''}
+      ${room.multi ? `
+        <div class="disp-join">
+          <div class="disp-hint">Join on your phone at</div>
+          <div class="disp-join-url">${esc(location.origin)}/play</div>
+          <div class="disp-hint">with the code</div>
+          <div class="room-code">${esc(room.code)}</div>
+        </div>
+        ${lobby.length ? `<div class="disp-join-list">
+          ${lobby.map(p => `<div class="disp-join-chip" style="border-color:${esc(p.color)}">
+            <span class="p-dot" style="background:${esc(p.color)}"></span>${esc(p.name)}
+          </div>`).join('')}
+        </div>` : '<div class="disp-hint">Waiting for players to join…</div>'}
+      ` : `
+        <div class="disp-hint">Set up players on the controller</div>
+        <div class="room-code-small">Game ${esc(room.code)}</div>
+      `}
     </div>`;
 }
 
@@ -116,7 +188,7 @@ function renderRoundIntro() {
       <div class="round-badge">Round ${STATE.roundIndex + 1} of ${STATE.selectedRounds.length}</div>
       <div class="round-name">${meta.name}</div>
       <div class="round-desc">${meta.desc}</div>
-      <div class="disp-hint">Get ready on the controller…</div>
+      <div class="disp-hint">Get ready${STATE.multi ? '' : ' on the controller'}…</div>
     </div>`;
 }
 
@@ -145,10 +217,7 @@ function renderChoice(v) {
   }).join('');
 
   const body = collecting ? `
-    <div class="disp-turn">
-      <span class="p-dot" style="background:${STATE.players[v.turnIdx].color}"></span>
-      ${esc(STATE.players[v.turnIdx].name)}'s turn — answer on the controller
-    </div>
+    ${turnLineHTML(v, 'answer')}
     <div class="disp-submitted">
       ${STATE.players.map((p, i) => `<div class="disp-submitted-chip ${v.submitted[i] ? 'done' : ''}" style="border-color:${p.color}">
         <span class="p-dot" style="background:${p.color}"></span>${esc(p.name)} ${v.submitted[i] ? '✓' : '…'}
@@ -189,10 +258,7 @@ function renderEST() {
   const collecting = v.phase === 'collecting';
 
   const body = collecting ? `
-    <div class="disp-turn">
-      <span class="p-dot" style="background:${STATE.players[v.turnIdx].color}"></span>
-      ${esc(STATE.players[v.turnIdx].name)}'s turn — enter a guess on the controller
-    </div>
+    ${turnLineHTML(v, 'enter a guess')}
     <div class="disp-submitted">
       ${STATE.players.map((p, i) => `<div class="disp-submitted-chip ${v.submitted[i] ? 'done' : ''}" style="border-color:${p.color}">
         <span class="p-dot" style="background:${p.color}"></span>${esc(p.name)} ${v.submitted[i] ? '✓' : '…'}
@@ -230,10 +296,7 @@ function renderBS() {
   const collecting = v.phase === 'collecting';
 
   const body = collecting ? `
-    <div class="disp-turn">
-      <span class="p-dot" style="background:${STATE.players[v.turnIdx].color}"></span>
-      ${esc(STATE.players[v.turnIdx].name)}'s turn — sort on the controller
-    </div>
+    ${turnLineHTML(v, 'sort')}
     <div class="bs-buckets-preview">
       ${q.buckets.map(name => `<div class="bs-bucket-chip">${esc(name)}</div>`).join('')}
     </div>
@@ -301,10 +364,7 @@ function renderClue() {
   }).join('');
 
   const body = collecting ? `
-    <div class="disp-turn">
-      <span class="p-dot" style="background:${STATE.players[v.turnIdx].color}"></span>
-      ${esc(STATE.players[v.turnIdx].name)}'s turn — answer on the controller
-    </div>
+    ${turnLineHTML(v, 'answer')}
     <div class="disp-submitted">
       ${STATE.players.map((p, i) => `<div class="disp-submitted-chip ${v.submitted[i] ? 'done' : ''}" style="border-color:${p.color}">
         <span class="p-dot" style="background:${p.color}"></span>${esc(p.name)} ${v.submitted[i] ? '✓' : '…'}
@@ -345,10 +405,7 @@ function renderSeq() {
   const opts = q.items.map(item => `<div class="qs-opt">${esc(item.text)}</div>`).join('');
 
   const body = collecting ? `
-    <div class="disp-turn">
-      <span class="p-dot" style="background:${STATE.players[v.turnIdx].color}"></span>
-      ${esc(STATE.players[v.turnIdx].name)}'s turn — answer on the controller
-    </div>
+    ${turnLineHTML(v, 'answer')}
     <div class="disp-submitted">
       ${STATE.players.map((p, i) => `<div class="disp-submitted-chip ${v.submitted[i] ? 'done' : ''}" style="border-color:${p.color}">
         <span class="p-dot" style="background:${p.color}"></span>${esc(p.name)} ${v.submitted[i] ? '✓' : '…'}
@@ -395,10 +452,7 @@ function renderQC() {
   const collecting = v.phase === 'collecting';
 
   const body = collecting ? `
-    <div class="disp-turn">
-      <span class="p-dot" style="background:${STATE.players[v.turnIdx].color}"></span>
-      ${esc(STATE.players[v.turnIdx].name)}'s turn — answer on the controller
-    </div>
+    ${turnLineHTML(v, 'answer')}
     <div class="disp-submitted">
       ${STATE.players.map((p, i) => `<div class="disp-submitted-chip ${v.submitted[i] ? 'done' : ''}" style="border-color:${p.color}">
         <span class="p-dot" style="background:${p.color}"></span>${esc(p.name)} ${v.submitted[i] ? '✓' : '…'}

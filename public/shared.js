@@ -88,18 +88,28 @@ function winnerText(players) {
   return `${names.slice(0, -1).join(', ')} & ${names[names.length - 1]} tie!`;
 }
 
-// Opens a WebSocket to this server, identifies as `role` ('display' | 'control'),
-// calls onState(snapshot) on every server update, and auto-reconnects on drop.
-function connect(role, onState, onError) {
+// Opens a WebSocket to this server, identifies as `role`
+// ('control' | 'display' | 'player' | 'quiz'), calls onState(snapshot) on
+// every server update, and auto-reconnects on drop.
+// opts.hello()     — extra fields for the hello message (game code, ids),
+//                    read again on every reconnect
+// opts.onMessage() — any other message from the server ('room', 'noRoom', …)
+function connect(role, onState, onError, opts = {}) {
   let ws;
 
+  function hello() {
+    ws.send(JSON.stringify({ type: 'hello', role, ...(opts.hello ? opts.hello() : {}) }));
+  }
+
   function open() {
-    ws = new WebSocket(`ws://${location.host}`);
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', role }));
+    // A site served over https must use the secure wss:// connection.
+    ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
+    ws.onopen = hello;
     ws.onmessage = e => {
       const msg = JSON.parse(e.data);
       if (msg.type === 'state') onState(msg.state);
-      else if (msg.type === 'error' && onError) onError(msg.message);
+      else if (msg.type === 'error') { if (onError) onError(msg.message); }
+      else if (opts.onMessage) opts.onMessage(msg);
     };
     ws.onclose = () => setTimeout(open, 1000);
   }
@@ -109,5 +119,21 @@ function connect(role, onState, onError) {
     send(type, payload) {
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, ...payload }));
     },
+    // Says hello again, e.g. after the user has typed a game code.
+    rehello() {
+      if (ws && ws.readyState === WebSocket.OPEN) hello();
+    },
   };
+}
+
+// The game code in the page address (?code=ABCD), if any.
+function codeFromURL() {
+  return (new URLSearchParams(location.search).get('code') || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+}
+
+// Puts the game code in the address bar, so a refresh rejoins the same game.
+function setURLCode(code) {
+  const url = new URL(location.href);
+  if (code) url.searchParams.set('code', code); else url.searchParams.delete('code');
+  history.replaceState(null, '', url);
 }
